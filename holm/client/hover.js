@@ -8,33 +8,22 @@ const validTrail=(trail,x,y)=>{
   for(const s of trail){if(!Array.isArray(s)||s.length!==3||!Number.isSafeInteger(s[0])||s[0]<=prev||!Number.isFinite(s[1])||!Number.isFinite(s[2]))return false;prev=s[0];}
   const last=trail.at(-1);return last[1]===x&&last[2]===y&&last[0]-trail[0][0]<=320;
 };
-const validHoverPath=(path,p)=>Array.isArray(path)&&path.length>=2&&path.length<=5&&path.every((s,i)=>Array.isArray(s)&&s.length===3&&s.every(Number.isFinite)&&s[0]>=0&&s[0]<=155&&(i?s[0]>=path[i-1][0]:s[0]===0))&&path.at(-1)[1]===p.pointer.x&&path.at(-1)[2]===p.pointer.y;
-const trailPath=p=>validTrail(p.pointer?.trail,p.pointer.x,p.pointer.y)?p.pointer.trail.map(([t,x,y],_,a)=>[t-a[0][0],x,y]).filter(s=>s[0]>=p.pointer.trail.at(-1)[0]-p.pointer.trail[0][0]-190):null;
-const smoothstep=t=>t*t*(3-2*t);
-const at=(path,t)=>{
-  while(path.length>1&&path[1][0]<t)path=path.slice(1);
-  if(path.length===1)return path[0];
-  const a=path[0],b=path[1],p=smoothstep(Math.max(0,Math.min(1,(t-a[0])/Math.max(1,b[0]-a[0]))));
-  return [t,a[1]+(b[1]-a[1])*p,a[2]+(b[2]-a[2])*p];
-};
-const resample=(path,prior)=>{
-  const end=path.at(-1),duration=Math.max(1,end[0]);
-  const span=Math.min(115,Math.max(55,duration));
-  const points=[];
-  if(prior){
-    const first=path[0],dx=end[1]-prior.x,dy=end[2]-prior.y;
-    if(Math.hypot(dx,dy)>900)return [[0,end[1],end[2]]];
-    path=[[0,prior.x,prior.y],...path.map(([t,x,y])=>[Math.max(1,t+18),x,y])];
+const validHoverPath=(path,p)=>Array.isArray(path)&&path.length>=2&&path.length<=10&&path.every((s,i)=>Array.isArray(s)&&s.length===3&&s.every(Number.isFinite)&&s[0]>=0&&s[0]<=320&&(i?s[0]>=path[i-1][0]:s[0]===0))&&path.at(-1)[1]===p.pointer.x&&path.at(-1)[2]===p.pointer.y;
+const trailPath=p=>validTrail(p.pointer?.trail,p.pointer.x,p.pointer.y)?p.pointer.trail.map(([t,x,y],_,a)=>[t-a[0][0],x,y]):null;
+const bendPath=(path,prior)=>{
+  const end=path.at(-1);if(!prior)return null;
+  const dx=end[1]-prior.x,dy=end[2]-prior.y,len=dx*dx+dy*dy;
+  const distance=Math.hypot(dx,dy);if(distance<8||distance>700)return null;
+  let best=null,dist=3;
+  for(const s of path.slice(0,-1)){
+    const t=len?Math.max(0,Math.min(1,((s[1]-prior.x)*dx+(s[2]-prior.y)*dy)/len)):0;
+    // Do not replay points at/behind the old target. Those cause visible snap-back.
+    if(t<.22||t>.88)continue;
+    const d=Math.hypot(prior.x+t*dx-s[1],prior.y+t*dy-s[2]);
+    if(d>dist){best=s;dist=d;}
   }
-  const steps=Math.max(2,Math.min(7,Math.ceil(span/18)+1));
-  let last=null;
-  for(let i=0;i<steps;i++){
-    const outT=Math.round(i*(span/(steps-1))),srcT=(i===steps-1?duration:duration*(outT/span));
-    const p=i===steps-1?[outT,end[1],end[2]]:at(path,srcT);
-    p[0]=outT;
-    if(!last||Math.hypot(p[1]-last[1],p[2]-last[2])>=.5||i===steps-1){points.push(p);last=p;}
-  }
-  return points;
+  if(!best)return null;
+  return [[0,best[1],best[2]],[Math.max(36,Math.min(58,end[0]-best[0])),end[1],end[2]]];
 };
 export class HoverPath {
   constructor(){this.samples=[];this.timers=new Map();this.targets=new Map();this.closed=false;}
@@ -59,15 +48,15 @@ export class HoverPath {
     if(!prior&&this.targets.size>=8){const oldest=this.targets.keys().next().value;this.cancel(oldest);this.targets.delete(oldest);}
     if(valid(p))this.targets.set(id,p.pointer);else this.targets.delete(id);
     if(!valid(p))return emit(e);
-    let path=trailPath(p)||p.holmHover;
-    if(!validHoverPath(path,p))return emit(e);
-    path=resample(path,prior);
-    if(path.length<2)return emit(e);
+    const rawPath=trailPath(p)||p.holmHover;
+    if(!validHoverPath(rawPath,p))return emit(e);
+    const path=bendPath(rawPath,prior);
+    if(!path)return emit(e);
     const {holmHover,...rest}=p;delete rest.pointer.trail;
-    const packets=await Promise.all(path.map(([,x,y],i)=>i===path.length-1?e:this.seal({...m,payload:{...rest,pointer:{...rest.pointer,x,y}}})));
-    if(this.closed)return;await emit(packets[0]);if(this.closed)return;
+    const mid=await this.seal({...m,payload:{...rest,pointer:{...rest.pointer,x:path[0][1],y:path[0][2]}}});
+    if(this.closed)return;await emit(mid);if(this.closed)return;
     const timers=[];this.timers.set(id,timers);
-    packets.slice(1).forEach((event,i)=>timers.push(setTimeout(()=>{if(this.closed||this.timers.get(id)!==timers)return;if(i+2===packets.length)this.timers.delete(id);Promise.resolve(emit(event)).catch(()=>{});},path[i+1][0])));
+    timers.push(setTimeout(()=>{if(this.closed||this.timers.get(id)!==timers)return;this.timers.delete(id);Promise.resolve(emit(e)).catch(()=>{});},path[1][0]));
   }
   close(){this.closed=true;for(const id of this.timers.keys())this.cancel(id);this.samples=[];this.targets.clear();this.roomKey=null;}
 }
